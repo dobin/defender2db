@@ -5,5 +5,168 @@
   </head>
   <body>
     {% include 'navigation.html' %}
+
+    <main class="indent">
+      <h2>What this project does</h2>
+      <p>Microsoft Defender definitions are distributed as packed <code>.vdm</code> files. After unpacking, a VDM database is a stream of binary records. Some records start or end a threat; others contain a signature, a reference to shared definition data, or information the current decoder does not yet interpret.</p>
+      <p>A <strong>threat</strong> is a named Defender entry. It can have multiple <strong>signatures</strong>, and a signature can be a detection rule, metadata, or a reference to another definition. Not every signature is a file-matching rule. For example, a static signature stores file fingerprints, while NID records are references into Defender's internal tables.</p>
+      <p><code>defender2db</code> converts the slow-to-inspect VDM data into a searchable, read-only SQLite snapshot. It also runs supported Lua/YARA generation during conversion so that normal browsing does not repeat that work.</p>
+
+      <h2>Big picture</h2>
+      <pre><code> Packed .vdm files
+ (compressed base + optional delta)
+             |
+             v
+   extract and patch streams
+             |
+             v
+    parse ordered TLV records
+             |
+      +------+------+
+      |             |
+      v             v
+ group records   decode supported
+ into threats    signature types
+      |             |
+      +------v------+
+        generate Lua/YARA
+        and JSON details
+             |
+             v
+     bulk-write SQLite snapshot
+       /                  \\
+ decoded rows          optional raw TLVs
+       \\                  /
+        searchable UI / API</code></pre>
+      <p>A TLV record is a <strong>type, length, value</strong> structure: the type identifies the record kind, the length describes its payload, and the value holds the packed data. Records are kept in source order because order can matter—for example, an environment/version check may affect following signatures.</p>
+
+      <h2>Database layout</h2>
+      <p>Each database represents one conversion/import. That import normally contains two effective streams: antivirus (<code>mpav</code>) and antispyware (<code>mpas</code>). The delta is applied to its matching base before parsing; source offsets refer to the resulting decompressed stream, not offsets in the packed <code>.vdm</code> container.</p>
+      <pre><code>import_info (one import)
+     |
+     +---- source: antivirus stream
+     |        |
+     |        +---- threat A ---- ordered signature rows
+     |        +---- threat B ---- ordered signature rows
+     |        +---- global/shared signature rows
+     |
+     +---- source: antispyware stream
+              |
+              +---- threat C ---- ordered signature rows
+              +---- global/shared signature rows
+
+signature row ---- optional raw_record row</code></pre>
+      <p>There are six tables:</p>
+      <table>
+        <thead>
+          <tr><th>Table</th><th>What it stores</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>import_info</code></td><td>Schema/decoder and definition versions, conversion time, and whether raw records were captured.</td></tr>
+          <tr><td><code>source</code></td><td>Stream kind, base/delta names, effective version, size, and hash.</td></tr>
+          <tr><td><code>threat</code></td><td>Searchable threat name and Defender metadata, source occurrence, signature count, and generated output.</td></tr>
+          <tr><td><code>signature</code></td><td>One row per parsed record, in source order, with local ID, source offset, optional owning threat, type/size/status, and JSON details. Shared/global records can have no threat owner.</td></tr>
+          <tr><td><code>macro_routine_key</code></td><td>One row per <code>MACRO_SOURCE</code> routine hash, indexed so the same routine can be found in other detections. The hashes are one-way and cannot be reversed to macro text.</td></tr>
+          <tr><td><code>raw_record</code></td><td>Optional exact bytes of the corresponding complete TLV record, including its header.</td></tr>
+        </tbody>
+      </table>
+      <p>The layout deliberately avoids a SQL table for each signature type or for nested pieces such as string patterns and behavior-tree edges. Common searchable facts are columns; type-specific interpretations are JSON. This keeps schema evolution simple as more VDM formats are understood.</p>
+
+      <h2>Signature types</h2>
+      <p>This table summarizes the signature types and record counts in the analyzed definition snapshot documented in <code>doc/sig_type_usage.md</code>. Counts are signature records, not unique threats; the short descriptions explain in plain language what each type checks or represents.</p>
+      <table>
+        <thead>
+          <tr><th>Signature type</th><th>Signature count</th><th>Short description</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>SIGNATURE_TYPE_SNID</code></td><td>2,203,169</td><td>Points to a shared signature definition instead of containing the full rule.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_STATIC</code></td><td>2,070,731</td><td>Matches a file using its size and fingerprints; can also mark known-clean or excluded files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_KCRCE</code></td><td>1,332,539</td><td>Checks file-region checksums to recognize known file content.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_PESTATIC</code></td><td>593,613</td><td>Recognizes a Windows executable using checksums from its file regions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_NID</code></td><td>176,947</td><td>References a definition stored in Defender's internal tables.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_PEHSTR_EXT</code></td><td>77,480</td><td>Looks for text patterns in Windows executable files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_VERSIONCHECK</code></td><td>60,880</td><td>Applies an environment or version condition to following detection rules.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_REVOKED_CERTIFICATE</code></td><td>53,348</td><td>Identifies certificates that have been revoked.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_AAGGREGATOREX</code></td><td>46,411</td><td>Combines other conditions into a logical detection rule.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_NSCRIPT_SP</code></td><td>35,154</td><td>Finds script content using hashes of script fragments and their positions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_NSCRIPT_BRUTE</code></td><td>32,738</td><td>Finds scripts containing a readable pattern or fragment.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_CKSIMPLEREC</code></td><td>22,313</td><td>Recognizes files using a short file key and checksums of selected regions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_SIGTREE_BM</code></td><td>17,467</td><td>Represents a behavior-style rule as a tree of conditions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_MACRO_SOURCE</code></td><td>16,158</td><td>Recognizes macro code through fingerprints of its routines.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_SIGTREE</code></td><td>10,017</td><td>Groups detection attributes and conditions in a tree structure.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_NSCRIPT_NORMAL</code></td><td>9,775</td><td>Detects scripts using sequences of fragment hashes and matching conditions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_PEHSTR</code></td><td>6,906</td><td>Looks for text patterns in Windows executable files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_AAGGREGATOR</code></td><td>6,646</td><td>Combines named signatures and conditions into a logical rule.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_FOLDERNAME</code></td><td>6,055</td><td>Matches a folder path or name, optionally relative to a Windows system folder.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_MACRO_PCODE64</code></td><td>5,925</td><td>Identifies macro behavior using 64-bit fingerprints of compiled instructions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_MACROHSTR_EXT</code></td><td>5,693</td><td>Looks for text patterns in macro documents.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_KVIR32</code></td><td>5,369</td><td>Recognizes 32-bit code using fingerprints of memory pages or code regions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_BM_INFO</code></td><td>4,192</td><td>Stores behavior-rule identifiers and related metadata.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_REGKEY</code></td><td>3,911</td><td>Checks a Windows registry key or value.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_CMDHSTR_EXT</code></td><td>2,941</td><td>Looks for suspicious or identifying text in command lines.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_DEXHSTR_EXT</code></td><td>2,766</td><td>Looks for text patterns in Android application bytecode.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_FILEPATH</code></td><td>2,479</td><td>Matches a file path or name, optionally relative to a Windows system folder.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_MACRO_PCODE</code></td><td>2,432</td><td>Identifies macro behavior using fingerprints of compiled instructions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_SIGTREE_EXT</code></td><td>2,205</td><td>Extends a rule tree with additional attributes and conditions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_ELFHSTR_EXT</code></td><td>1,944</td><td>Looks for text patterns in Linux ELF executable files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_NID64</code></td><td>1,919</td><td>References an internal Defender definition using a 64-bit record identifier.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_CKOLDREC</code></td><td>1,740</td><td>Recognizes a file using checksums of two regions and associated flags.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_BRUTE</code></td><td>1,725</td><td>Finds a script or other content that matches a pattern.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_BOOT</code></td><td>1,203</td><td>Recognizes boot-sector or boot-image content using patterns and checksums.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_ASEP_FILEPATH</code></td><td>1,191</td><td>Matches paths associated with automatic startup or persistence locations.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_FOPEX</code></td><td>1,189</td><td>Checks for code patterns at a specific file offset, including wildcard bytes.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_PEBMPAT</code></td><td>955</td><td>Looks for code patterns in process memory.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_MACHOHSTR_EXT</code></td><td>952</td><td>Looks for text patterns in macOS Mach-O executable files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_NDAT</code></td><td>837</td><td>Matches typed data values or text patterns, sometimes using a regular expression.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_FOP</code></td><td>790</td><td>Checks for a literal code pattern at a specific file offset.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_ARHSTR_EXT</code></td><td>622</td><td>Looks for text patterns in archive files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_AUTOITHSTR_EXT</code></td><td>576</td><td>Looks for text patterns in installer files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_LUASTANDALONE</code></td><td>452</td><td>Stores a standalone Lua detection script and when it should run.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_JAVAHSTR_EXT</code></td><td>342</td><td>Looks for text patterns in Java application files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_HOSTSENTRY</code></td><td>204</td><td>Matches a host or address entry, such as a line in a hosts file.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_KPAT</code></td><td>183</td><td>Checks data for a key-based pattern with literal or wildcard bytes.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_POLYVIR32</code></td><td>151</td><td>Recognizes 32-bit code using an anchor and checksums across code regions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_KPATEX</code></td><td>82</td><td>Checks data for an extended key-based pattern with wildcard instructions.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_FOPEX64</code></td><td>55</td><td>Checks 64-bit code patterns at a file offset, including wildcard bytes.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_UNKNOWN</code></td><td>50</td><td>An unrecognized record type; only its raw data is available.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_SNIDEX2</code></td><td>49</td><td>An unimplemented extended reference record; raw data is retained.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_MSILFOP</code></td><td>36</td><td>An unimplemented .NET file-offset pattern record; raw data is retained.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_FOP64</code></td><td>15</td><td>Checks 64-bit code for a literal pattern at a specific file offset.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_DEFAULTS</code></td><td>14</td><td>An unimplemented defaults or configuration record; raw data is retained.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_PUA_APPMAP</code></td><td>8</td><td>An unimplemented application-mapping record; raw data is retained.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_VBFOP</code></td><td>2</td><td>An unimplemented Visual Basic file-offset pattern record; raw data is retained.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_DOSHSTR_EXT</code></td><td>1</td><td>Looks for text patterns in DOS executable files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_INNOHSTR_EXT</code></td><td>1</td><td>Looks for text patterns in Inno Setup installer files.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_EXPLICITRESOURCE</code></td><td>1</td><td>An unimplemented executable-resource record; raw data is retained.</td></tr>
+          <tr><td><code>SIGNATURE_TYPE_DMGHSTR_EXT</code></td><td>1</td><td>Looks for text patterns in macOS disk-image files.</td></tr>
+        </tbody>
+      </table>
+
+      <h2>What is stored for a signature</h2>
+      <p>Parser objects exist temporarily while converting the VDM. Each supported signature parser explicitly converts its interpretation into ordinary JSON values. For example, a STATIC fingerprint might be stored as:</p>
+      <pre><code>{
+  "partial_crc1": 4160239032,
+  "partial_crc2": 1451528285,
+  "partial_crc3": 400282949,
+  "file_size": 607744,
+  "flags": 8192,
+  "hash_type": "crc32",
+  "file_hash_hex": "282ac51f",
+  "prefix_match": false
+}</code></pre>
+      <p>Useful interpreted byte values (such as hashes, keys, or pattern bytes) are represented as lowercase hex strings. The complete original record bytes are separate and optional.</p>
+      <p>Every signature row also records its source offset, type ID, record/payload sizes, role (such as signature, threat boundary, or global record)</p>
+
+      <h2>Signature references</h2>
+      <p>Some signatures point to other data instead of containing the referenced signature body. For example, SNID identifies a shared record by an opaque key and type, and NID/NID64 identify entries in Defender's internal tables. Aggregator expressions can also mention named signatures.</p>
+      <pre><code>Threat
+  |
+  +-- embedded signature details (interpreted JSON)
+  |
+  +-- reference { key, kind/type, optional group/name }
+                           |
+                           +-- shared, external, or unresolved definition</code></pre>
+    </main>
+
   </body>
 </html>

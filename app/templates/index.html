@@ -62,9 +62,7 @@
     </tbody>
   </table>
   {% endif %}
-   {% if metadata %}<p>Schema {{ metadata.schema_version }} · Decoder {{ metadata.decoder_version }} ·
-    Raw records: {{ 'captured' if metadata.raw_included else 'not captured; rebuild with --convert --include-raw to capture' }}</p>{% endif %}
-
+  
   <h2>Source</h2>
   Source at <a href="https://github.com/dobin/defender2db">github.com/dobin/defender2db</a>
 
