@@ -1,13 +1,30 @@
 """Model Context Protocol server exposing the threat REST API operations."""
 
 import os
+from urllib.parse import urlsplit
 
+from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from defender2yara.threat_api import get_signature_details, get_raw_record, RawUnavailableError
 from defender2yara.threat_api import get_threat_details
 from defender2yara.threat_api import search_threats as search_threat_records
 
-mcp = FastMCP("defender2db")
+load_dotenv()
+
+
+def _allowed_hosts() -> list[str]:
+    domain = os.environ.get("DOMAIN", "")
+    hostname = urlsplit(domain if "://" in domain else f"//{domain}").hostname
+    if not hostname:
+        return ["localhost", "localhost:*"]
+    return [hostname, f"{hostname}:*"]
+
+
+mcp = FastMCP(
+    "defender2db",
+    transport_security=TransportSecuritySettings(allowed_hosts=_allowed_hosts()),
+)
 
 
 @mcp.tool()
@@ -51,9 +68,6 @@ def main() -> None:
 
 
 def main_http() -> None:
-    from dotenv import load_dotenv
-
-    load_dotenv()
     mcp.settings.host = os.environ.get('MCP_HOST', '127.0.0.1')
     mcp.settings.port = int(os.environ.get('MCP_PORT', '8000'))
     mcp.run(transport='streamable-http')
